@@ -20,6 +20,10 @@ def main():
             marker = 'PASS forward and FMM' if wells is None else f'PASS inversion wells={wells}'
             if marker not in result.stdout.splitlines():
                 raise RuntimeError(f'{marker} missing from output.\n{result.stdout}')
+            if wells is None:
+                for node in (1, 18, 34, 51, 68):
+                    if f"FMM grid node (x, z): ({node}, 0)" not in result.stdout:
+                        raise RuntimeError(f"Missing expected FMM node {node}")
             print(marker, flush=True)
     print('PASS: all five CPU checks completed.')
 

@@ -118,13 +118,15 @@ class MultiScalePINN(nn.Module):
 # ─── FMM reference solver ─────────────────────────────────────────────────────
 def compute_fmm(velocity_field, src_x, src_z, dx, dz):
     NX, NZ = velocity_field.shape
-    slowness = 1.0 / velocity_field
 
     phi = -np.ones((NZ, NX))
-    ix  = int(round(src_x / dx))
-    iz  = int(round(src_z / dz))
+    # Source positions are specified to 0.001 km. Remove float32 storage
+    # noise before rounding to the nearest grid node, with ties to even.
+    ix = int(np.rint(round(float(src_x), 3) / dx))
+    iz = int(np.rint(round(float(src_z), 3) / dz))
     ix  = np.clip(ix, 0, NX - 1)
     iz  = np.clip(iz, 0, NZ - 1)
+    print(f"    FMM grid node (x, z): ({ix}, {iz})")
     phi[iz, ix] = 1.0
 
     T_fmm = skfmm.travel_time(phi, velocity_field.T, dx=[dz, dx])
