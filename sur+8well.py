@@ -3,10 +3,10 @@ import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.interpolate import griddata
-# 引入计算 SSIM 的依赖库（若环境中未安装，请执行 pip install scikit-image）
+
 from skimage.metrics import structural_similarity as ssim
 
-# 基础设置
+# Seed and device selection
 torch.manual_seed(42)
 np.random.seed(42)
 from experiment import configure, check_inversion
@@ -30,7 +30,7 @@ grid_pts = np.vstack([grid_x.ravel(), grid_z.ravel()]).T
 all_coords = torch.from_numpy(grid_pts.astype(np.float32)).to(device)
 
 
-# ========== 改进1：多尺度 Fourier 特征映射 ==========
+# Multiscale Fourier embedding
 class MultiScaleFourierMapping(nn.Module):
     def __init__(self, input_dim=2, map_size=64, scales=(1.0, 5.0, 10.0, 20.0)):
         super().__init__()
@@ -79,7 +79,7 @@ class MultiScalePINN(nn.Module):
         return self.head(h)
 
 
-# ========== 改进2：自适应配点 (RAR) ==========
+# Residual-based adaptive sampling
 class AdaptiveCollocationSampler:
     def __init__(self, N_pool=20000, N_sample=1500, refresh_every=200):
         self.N_pool = N_pool
@@ -116,7 +116,7 @@ class AdaptiveCollocationSampler:
         return self.pool[idx].clone()
 
 
-# ========== 改进3：自适应损失权重 (SA-PINN) ==========
+# Adaptive weights on collocation-batch entries
 class SelfAdaptiveWeights(nn.Module):
     def __init__(self, N):
         super().__init__()
@@ -127,7 +127,7 @@ class SelfAdaptiveWeights(nn.Module):
         return w / (w.mean() + 1e-8)
 
 
-# ========== 改进4：互易性正则化 ==========
+# Pairwise traveltime reciprocity
 def reciprocity_loss(tau_nets, sources_t):
     loss = torch.tensor(0.0, device=device)
     n = len(sources_t)
@@ -150,7 +150,7 @@ def reciprocity_loss(tau_nets, sources_t):
     return loss / max(count, 1)
 
 
-# ========== 观测系统 ==========
+# Surface and borehole geometry
 print("Step 2: Setting up observation system...")
 N_SOURCES = 5
 src_x_coords = np.linspace(0.1, X_axis.max() - 0.1, N_SOURCES).astype(np.float32)
@@ -165,7 +165,7 @@ wells_list = [np.stack([np.full(50, wx), z_pts], axis=1) for wx in well_x_locs]
 receivers_np = np.concatenate([surf_rec] + wells_list, axis=0).astype(np.float32)
 rec_coords = torch.from_numpy(receivers_np).to(device)
 
-# ========== 正演 ==========
+# Forward solves
 print(f"\nStep 3: Forward modeling...")
 all_obs_times = []
 for s_idx, s_pos in enumerate(sources_t_list):
@@ -191,7 +191,7 @@ for s_idx, s_pos in enumerate(sources_t_list):
         all_obs_times.append(dr * (S_MIN + fwd_net(rec_coords) * (S_MAX - S_MIN)))
     print(f"  Source {s_idx + 1} done.")
 
-# ========== 反演 ==========
+# Joint inversion
 print("\nStep 4: Inversion...")
 vel_model = MultiScalePINN(1).to(device)
 tau_nets = [MultiScalePINN(1).to(device) for _ in range(N_SOURCES)]
@@ -215,13 +215,13 @@ for epoch in range(args.inverse_steps):
     v_pred = V_MIN + vel_model(p_c) * (V_MAX - V_MIN)
 
     for s_idx, s_pos in enumerate(sources_t_list):
-        # 数据损失
+        # Data misfit
         r_obs = rec_coords - s_pos
         d_obs = torch.sqrt((r_obs ** 2).sum(1, keepdim=True)) + epsilon
         t_pred = d_obs * (S_MIN + tau_nets[s_idx](rec_coords) * (S_MAX - S_MIN))
         loss_data += torch.mean((t_pred - all_obs_times[s_idx]) ** 2)
 
-        # 物理损失
+        # Eikonal residual
         r_c = p_c - s_pos
         d_c = torch.sqrt((r_c ** 2).sum(1, keepdim=True)) + epsilon
         tau_c = S_MIN + tau_nets[s_idx](p_c) * (S_MAX - S_MIN)
@@ -235,7 +235,7 @@ for epoch in range(args.inverse_steps):
     g_v = torch.autograd.grad(v_pred, p_c, torch.ones_like(v_pred), create_graph=True)[0]
     loss_smooth = torch.mean(g_v ** 2)
 
-    # 权重调整
+    # Ramp up the physics coefficient.
     phys_w = 1e-2 * min(1.0, epoch / 2000.0)
     total_loss = 30.0 * loss_data + phys_w * loss_phys + 5.0 * loss_recip + 1e-5 * loss_smooth
 
@@ -247,24 +247,24 @@ for epoch in range(args.inverse_steps):
         print(f"Epoch {epoch:5d} | Loss: {total_loss.item():.3e} | Smooth: {loss_smooth.item():.3e}")
 
 
-# ========== Step 5: 计算新评价指标与可视化 ==========
+# Evaluation and plotting
 print("\nStep 5: Visualizing and quantitative evaluation...")
 with torch.no_grad():
     v_inv = (V_MIN + vel_model(all_coords)*(V_MAX-V_MIN)).cpu().numpy().reshape(NX, NZ)
 
-# ─── 核心指标计算 ───
-# 1. 整体平均绝对误差 (总 MAE)
+
+# Whole-grid mean absolute error
 mae_total = np.mean(np.abs(v_inv - true_velocity_field))
 
-# 2. 深度分层掩膜 (Z 轴分界线为 0.4 km)
+# Depth masks separated at 0.4 km
 shallow_mask = Z_axis < 0.4
 deep_mask = Z_axis >= 0.4
 
-# 计算浅部与深部区域的 MAE (注意：速度矩阵第二维代表深度轴 Z)
+# Depth is the second spatial index.
 mae_shallow = np.mean(np.abs(v_inv[:, shallow_mask] - true_velocity_field[:, shallow_mask]))
 mae_deep = np.mean(np.abs(v_inv[:, deep_mask] - true_velocity_field[:, deep_mask]))
 
-# 3. 结构相似性 (SSIM)
+# Structural similarity
 ssim_val = ssim(true_velocity_field, v_inv, data_range=V_MAX - V_MIN)
 
 check_inversion(args, receivers_np, total_loss, v_inv, true_velocity_field,

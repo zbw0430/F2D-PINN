@@ -3,10 +3,10 @@ import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.interpolate import griddata
-# 引入计算 SSIM 的库
+
 from skimage.metrics import structural_similarity as ssim
 
-# ========== 1. 环境设置 ==========
+# Seed and device selection
 torch.manual_seed(42)
 np.random.seed(42)
 from experiment import configure, check_inversion
@@ -25,14 +25,14 @@ S_MIN, S_MAX = 1.0 / V_MAX, 1.0 / V_MIN
 norm_tensor = torch.tensor([X_axis.max(), Z_axis.max()], device=device, dtype=torch.float32)
 epsilon     = torch.tensor(1e-8, device=device, dtype=torch.float32)
 
-# 全局网格
+# Global evaluation grid
 grid_x, grid_z = np.meshgrid(X_axis, Z_axis, indexing='ij')
 grid_pts   = np.vstack([grid_x.ravel(), grid_z.ravel()]).T.astype(np.float32)
 all_coords = torch.from_numpy(grid_pts).to(device)
 print(f"  Domain: {NX}x{NZ} grid, V=[{V_MIN:.3f}, {V_MAX:.3f}] km/s")
 
 
-# ========== 3. 观测系统：地表 + 4 口井 ==========
+# Acquisition geometry: surface and four wells
 print("Step 2: Setting up observation system (Surface + 4 Wells)...")
 
 N_SOURCES = 5
@@ -40,7 +40,7 @@ src_x = np.linspace(0.1, X_axis.max() - 0.1, N_SOURCES, dtype=np.float32)
 sources_np     = np.stack([src_x, np.zeros(N_SOURCES, dtype=np.float32)], axis=1)
 sources_t_list = [torch.from_numpy(sources_np[i]).to(device) for i in range(N_SOURCES)]
 
-# 4 口井：左边界、1/3处、2/3处、右边界
+# Wells at the two boundaries and the two trisection points.
 N_WELLS          = 4
 well_x_locations = np.array([
     0.0,
@@ -51,14 +51,14 @@ well_x_locations = np.array([
 N_WELL_REC = 50
 z_pts = np.linspace(0, Z_axis.max(), N_WELL_REC, dtype=np.float32)
 
-# 地表接收器
+# Surface receivers
 N_SURF_REC   = 100
 surf_rec     = np.stack([
     np.linspace(0, X_axis.max(), N_SURF_REC, dtype=np.float32),
     np.zeros(N_SURF_REC, dtype=np.float32)
 ], axis=1)
 
-# 4 口井接收器
+# Borehole receivers
 wells_list = [
     np.stack([np.full(N_WELL_REC, wx, dtype=np.float32), z_pts], axis=1)
     for wx in well_x_locations
@@ -72,7 +72,7 @@ print(f"  {N_SOURCES} sources | {N_WELLS} wells (x={well_x_locations.round(2)}) 
       f"{N_SURF_REC} surface + {N_WELLS*N_WELL_REC} well = {N_REC} total receivers")
 
 
-# ========== 4. 网络架构：多尺度 Fourier + 残差块 ==========
+# Multiscale Fourier features and residual blocks
 class MultiScaleFourierMapping(nn.Module):
     def __init__(self, input_dim=2, map_size=64, scales=(1.0, 5.0, 10.0, 20.0)):
         super().__init__()
@@ -119,7 +119,7 @@ class MultiScalePINN(nn.Module):
         return self.head(h)
 
 
-# ========== 5. 自适应配点采样器（RAR）==========
+# Residual-based adaptive sampling
 class AdaptiveCollocationSampler:
     def __init__(self, N_pool=20000, N_sample=1500, refresh_every=200):
         self.N_pool        = N_pool
@@ -158,7 +158,7 @@ class AdaptiveCollocationSampler:
         return self.pool[idx].clone()
 
 
-# ========== 6. 自适应损失权重（SA-PINN）==========
+# Adaptive weights on collocation-batch entries
 class SelfAdaptiveWeights(nn.Module):
     def __init__(self, N):
         super().__init__()
@@ -169,7 +169,7 @@ class SelfAdaptiveWeights(nn.Module):
         return w / (w.mean() + 1e-8)
 
 
-# ========== 7. 互易性正则化 ==========
+# Pairwise traveltime reciprocity
 def reciprocity_loss(tau_nets, sources_list):
     loss  = torch.tensor(0.0, device=device)
     count = 0
@@ -192,7 +192,7 @@ def reciprocity_loss(tau_nets, sources_list):
     return loss / max(count, 1)
 
 
-# ========== 8. 正演（生成观测走时）==========
+# Forward modeling to synthesize receiver times
 print(f"\nStep 3: Forward modeling for {N_SOURCES} sources...")
 all_obs_times = []
 
@@ -227,7 +227,7 @@ for s_idx, s_pos in enumerate(sources_t_list):
     print(f"  Source {s_idx+1}/{N_SOURCES} done.")
 
 
-# ========== 9. 反演（融合4项改进）==========
+# Joint velocity and traveltime inversion
 print(f"\nStep 4: Inversion (MultiScale-FF + RAR + SA-PINN + Reciprocity)...")
 if device.type == 'cuda':
     torch.cuda.synchronize(); torch.cuda.empty_cache()
@@ -259,13 +259,13 @@ for epoch in range(EPOCHS):
     v_pred = V_MIN + vel_model(p_c) * (V_MAX - V_MIN)
 
     for s_idx, s_pos in enumerate(sources_t_list):
-        # --- 数据损失 ---
+        # Data misfit
         r_obs  = rec_coords - s_pos
         d_obs  = torch.sqrt((r_obs**2).sum(1, keepdim=True)) + epsilon
         t_pred = d_obs * (S_MIN + tau_nets[s_idx](rec_coords) * (S_MAX - S_MIN))
         loss_data = loss_data + torch.mean((t_pred - all_obs_times[s_idx])**2)
 
-        # --- 物理损失 ---
+        # Eikonal residual
         r_c   = p_c - s_pos
         d_c   = torch.sqrt((r_c**2).sum(1, keepdim=True)) + epsilon
         tau_c = S_MIN + tau_nets[s_idx](p_c) * (S_MAX - S_MIN)
@@ -304,12 +304,12 @@ for epoch in range(EPOCHS):
               f"Smooth={loss_smooth.item():.3e}")
 
 
-# ========== 10. 可视化与指标计算 ==========
+# Evaluation and plotting
 print("\nStep 5: Visualizing results and calculating metrics...")
 with torch.no_grad():
     v_inv = (V_MIN + vel_model(all_coords) * (V_MAX - V_MIN)).cpu().numpy().reshape(NX, NZ)
 
-# ─── 核心指标计算 ───
+# MAE by depth and structural similarity
 mae_total = np.mean(np.abs(v_inv - true_velocity_field))
 shallow_mask = Z_axis < 0.4
 deep_mask = Z_axis >= 0.4
@@ -334,12 +334,12 @@ axes[0].set_title("True Velocity Model")
 fig.colorbar(im0, ax=axes[0])
 
 im1 = axes[1].imshow(v_inv.T, extent=plot_ext, cmap='jet', aspect='equal', vmin=V_MIN, vmax=V_MAX)
-# 【修改1】所有接收器（包含4口井）的颜色都统一改为白色
+# White dots mark all receiver locations.
 axes[1].scatter(receivers_np[:,0], receivers_np[:,1], c='white', s=2, alpha=0.4)
 axes[1].set_title(f"Inverted Velocity")
 fig.colorbar(im1, ax=axes[1])
 
-# 【修改2】强制固定同一误差刻度（vmin=0, vmax=0.4），使得不同观测系统之间的误差深度直接可比
+# Use a common 0 to 0.4 km/s error scale for all geometries.
 im2 = axes[2].imshow(err.T, extent=plot_ext, cmap='Reds', aspect='equal', vmin=0, vmax=0.4)
 axes[2].set_title(f"Absolute Error")
 fig.colorbar(im2, ax=axes[2])

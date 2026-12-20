@@ -235,9 +235,9 @@ fig, axes = plt.subplots(
 if N_SHOW == 1:
     axes = axes[np.newaxis, :]
 
-# 颜色映射方案转换
-cmap_V   = plt.cm.jet   # 匹配参考图中的红黄蓝喷特色调
-cmap_err = plt.cm.Reds  # 第三列误差图回溯为原版的红色渐变
+# Velocity and error color maps.
+cmap_V   = plt.cm.jet
+cmap_err = plt.cm.Reds
 
 for row in range(N_SHOW):
     s_idx = row
@@ -251,7 +251,7 @@ for row in range(N_SHOW):
     im = ax.imshow(true_velocity_field.T, extent=extent, origin='upper',
                    cmap=cmap_V, vmin=V_MIN, vmax=V_MAX, aspect='auto')
 
-    # 纯白线等值线，不标注数值 (去掉了 clabel)
+    # White traveltime contours.
     ax.contour(X_axis, Z_axis, T_p.T, levels=15, colors='white', linewidths=0.8)
 
     ax.scatter(sx, sz, c='yellow', s=80, marker='*',
@@ -269,7 +269,7 @@ for row in range(N_SHOW):
     im = ax.imshow(true_velocity_field.T, extent=extent, origin='upper',
                    cmap=cmap_V, vmin=V_MIN, vmax=V_MAX, aspect='auto')
 
-    # 纯白线等值线，不标注数值 (去掉了 clabel)
+    # White traveltime contours.
     ax.contour(X_axis, Z_axis, T_f.T, levels=15, colors='white', linewidths=0.8)
 
     ax.scatter(sx, sz, c='yellow', s=80, marker='*',
@@ -282,7 +282,7 @@ for row in range(N_SHOW):
     ax.set_xlabel('Position (km)')
     ax.set_ylabel('Depth (km)')
 
-    # ── col 2: absolute error (完全回溯到上一版) ──────────────────────────
+    # Column 3: absolute error in milliseconds.
     ax = axes[row, 2]
     im = ax.imshow(E.T, extent=extent, origin='upper',
                    cmap=cmap_err, vmin=0, vmax=err_max, aspect='auto')
