@@ -9,23 +9,11 @@ from skimage.metrics import structural_similarity as ssim
 # ========== 1. 环境设置 ==========
 torch.manual_seed(42)
 np.random.seed(42)
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+from experiment import configure, check_inversion
+
+args, true_velocity_field = configure(4)
+device = args.device
 print(f"Using device: {device}")
-
-# ========== 2. 数据加载 ==========
-print("Step 1: Preparing model and domain...")
-try:
-    fwi_data = np.load('./model10.npy')
-except FileNotFoundError:
-    print("  model10.npy not found, generating dummy model...")
-    xx, zz = np.meshgrid(np.linspace(0, 1, 70), np.linspace(0, 1, 70))
-    dummy_vel = 1.8 + 1.5 * zz
-    dummy_vel[25:45, 15:55] += 0.7
-    fwi_data = dummy_vel.reshape(1, 1, 70, 70)
-
-raw_field = fwi_data[0, 0, :, :].T
-true_velocity_field = raw_field if np.max(raw_field) < 10 else raw_field / 1000.0
-true_velocity_field = true_velocity_field.astype(np.float32)
 
 NX, NZ  = true_velocity_field.shape
 DX, DZ  = 0.1, 0.1
@@ -216,9 +204,9 @@ for s_idx, s_pos in enumerate(sources_t_list):
     opt_fwd = torch.optim.Adam(fwd_net.parameters(), lr=1e-3)
     sch_fwd = torch.optim.lr_scheduler.CosineAnnealingLR(opt_fwd, T_max=2000, eta_min=1e-5)
 
-    for i in range(2001):
+    for i in range(args.forward_steps):
         opt_fwd.zero_grad(set_to_none=True)
-        idx   = torch.randint(0, len(all_coords), (1000,))
+        idx   = torch.randint(0, len(all_coords), (args.batch,))
         p     = all_coords[idx].clone().requires_grad_(True)
         r     = p - s_pos
         dist  = torch.sqrt((r**2).sum(1, keepdim=True)) + epsilon
@@ -247,8 +235,8 @@ if device.type == 'cuda':
 vel_model = MultiScalePINN(1, hidden=256, n_res=4).to(device)
 tau_nets  = [MultiScalePINN(1, hidden=256, n_res=4).to(device) for _ in range(N_SOURCES)]
 
-N_COLL      = 1500
-rar_sampler = AdaptiveCollocationSampler(N_pool=20000, N_sample=N_COLL, refresh_every=200)
+N_COLL = args.collocation
+rar_sampler = AdaptiveCollocationSampler(args.pool, N_COLL, args.refresh)
 sa_weights  = SelfAdaptiveWeights(N_COLL).to(device)
 
 all_params  = (list(vel_model.parameters()) +
@@ -257,7 +245,7 @@ all_params  = (list(vel_model.parameters()) +
 optimizer   = torch.optim.Adam(all_params, lr=4e-4, weight_decay=1e-5)
 scheduler   = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=8001, eta_min=1e-5)
 
-EPOCHS = 8001
+EPOCHS = args.inverse_steps
 for epoch in range(EPOCHS):
     optimizer.zero_grad(set_to_none=True)
 
@@ -329,15 +317,12 @@ mae_shallow = np.mean(np.abs(v_inv[:, shallow_mask] - true_velocity_field[:, sha
 mae_deep = np.mean(np.abs(v_inv[:, deep_mask] - true_velocity_field[:, deep_mask]))
 ssim_val = ssim(true_velocity_field, v_inv, data_range=V_MAX - V_MIN)
 
-# ─── 打印控制台表格 ───
-print("\n" + "="*85)
-print(f"{'观测系统 (Observation System)':<25} | {'总 MAE (km/s)':<13} | {'浅部 MAE (z<0.4km)':<18} | {'深部 MAE (z>=0.4km)':<18} | {'SSIM':<8}")
-print("-"*85)
-print(f"{'Surface + 4-Well Receivers':<25} | {mae_total:<13.5f} | {mae_shallow:<18.5f} | {mae_deep:<18.5f} | {ssim_val:<8.4f}")
-print("="*85 + "\n")
+check_inversion(args, receivers_np, total_loss, v_inv, true_velocity_field,
+                [mae_total, mae_shallow, mae_deep, ssim_val])
+if args.quick:
+    raise SystemExit(0)
 
-# ─── 可视化对齐 ───
-err      = np.abs(v_inv - true_velocity_field)
+err = np.abs(v_inv - true_velocity_field)
 plot_ext = [0, X_axis.max(), Z_axis.max(), 0]
 
 fig, axes = plt.subplots(1, 3, figsize=(20, 6), dpi=100)
@@ -366,4 +351,4 @@ for ax in axes:
 plt.tight_layout()
 plt.savefig("sur_4well_improved.png", dpi=300)
 print("Saved: sur_4well_improved.png")
-plt.show()
+plt.close(fig)

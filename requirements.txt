@@ -1,0 +1,7 @@
+# Python 3.9–3.11. For a GPU build, install the matching PyTorch wheel first.
+numpy>=1.23.5,<2
+scipy>=1.10,<1.14
+scikit-image>=0.21,<0.25
+matplotlib>=3.5.2,<3.10
+scikit-fmm>=2023.4.2,<=2024.9.16
+torch>=2.0.1,<2.3

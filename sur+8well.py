@@ -9,21 +9,11 @@ from skimage.metrics import structural_similarity as ssim
 # 基础设置
 torch.manual_seed(42)
 np.random.seed(42)
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+from experiment import configure, check_inversion
+
+args, true_velocity_field = configure(8)
+device = args.device
 print(f"Using device: {device}")
-
-# ========== 数据加载 ==========
-print("Step 1: Preparing model and domain...")
-try:
-    fwi_data = np.load('./model10.npy')
-except FileNotFoundError:
-    xx, zz = np.meshgrid(np.linspace(0, 1, 70), np.linspace(0, 1, 70))
-    dummy_vel = 1.8 + 1.5 * zz
-    dummy_vel[25:45, 15:55] += 0.7
-    fwi_data = dummy_vel.reshape(1, 1, 70, 70)
-
-raw_field = fwi_data[0, 0, :, :].T
-true_velocity_field = raw_field if np.max(raw_field) < 10 else raw_field / 1000.0
 
 NX, NZ = true_velocity_field.shape
 DX, DZ = 0.1, 0.1
@@ -167,7 +157,7 @@ src_x_coords = np.linspace(0.1, X_axis.max() - 0.1, N_SOURCES).astype(np.float32
 sources_np = np.stack([src_x_coords, np.zeros(N_SOURCES, dtype=np.float32)], axis=1)
 sources_t_list = [torch.from_numpy(sources_np[i]).to(device) for i in range(N_SOURCES)]
 
-N_WELLS = 8
+N_WELLS = args.wells
 well_x_locs = np.linspace(0, X_axis.max(), N_WELLS)
 z_pts = np.linspace(0, Z_axis.max(), 50)
 surf_rec = np.stack([np.linspace(0, X_axis.max(), 100), np.zeros(100)], axis=1)
@@ -181,9 +171,9 @@ all_obs_times = []
 for s_idx, s_pos in enumerate(sources_t_list):
     fwd_net = MultiScalePINN(1).to(device)
     opt_fwd = torch.optim.Adam(fwd_net.parameters(), lr=1e-3)
-    for i in range(2001):
+    for i in range(args.forward_steps):
         opt_fwd.zero_grad(set_to_none=True)
-        idx = torch.randint(0, len(all_coords), (1000,))
+        idx = torch.randint(0, len(all_coords), (args.batch,))
         p = all_coords[idx].clone().requires_grad_(True)
         r = p - s_pos
         dist = torch.sqrt((r ** 2).sum(1, keepdim=True)) + epsilon
@@ -205,15 +195,15 @@ for s_idx, s_pos in enumerate(sources_t_list):
 print("\nStep 4: Inversion...")
 vel_model = MultiScalePINN(1).to(device)
 tau_nets = [MultiScalePINN(1).to(device) for _ in range(N_SOURCES)]
-N_COLL = 1500
-rar_sampler = AdaptiveCollocationSampler(N_sample=N_COLL)
+N_COLL = args.collocation
+rar_sampler = AdaptiveCollocationSampler(args.pool, N_COLL, args.refresh)
 sa_weights = SelfAdaptiveWeights(N_COLL).to(device)
 
 all_params = list(vel_model.parameters()) + [p for tn in tau_nets for p in tn.parameters()] + list(
     sa_weights.parameters())
 optimizer = torch.optim.Adam(all_params, lr=4e-4)
 
-for epoch in range(8001):
+for epoch in range(args.inverse_steps):
     optimizer.zero_grad(set_to_none=True)
 
     rar_sampler.update_weights(vel_model, tau_nets, sources_t_list, epoch)
@@ -277,30 +267,27 @@ mae_deep = np.mean(np.abs(v_inv[:, deep_mask] - true_velocity_field[:, deep_mask
 # 3. 结构相似性 (SSIM)
 ssim_val = ssim(true_velocity_field, v_inv, data_range=V_MAX - V_MIN)
 
-# ─── 打印控制台表格 (完美对齐图片排版) ───
-print("\n" + "="*85)
-print(f"{'观测系统 (Observation System)':<25} | {'总 MAE (km/s)':<13} | {'浅部 MAE (z<0.4km)':<18} | {'深部 MAE (z>=0.4km)':<18} | {'SSIM':<8}")
-print("-"*85)
-print(f"{'Surface + 8-Well Receivers':<25} | {mae_total:<13.5f} | {mae_shallow:<18.5f} | {mae_deep:<18.5f} | {ssim_val:<8.4f}")
-print("="*85 + "\n")
+check_inversion(args, receivers_np, total_loss, v_inv, true_velocity_field,
+                [mae_total, mae_shallow, mae_deep, ssim_val])
+if args.quick:
+    raise SystemExit(0)
 
-# ─── 绘图展示 ───
 plot_ext = [0, X_axis.max(), Z_axis.max(), 0]
 fig, axes = plt.subplots(1, 3, figsize=(20, 6), dpi=100)
 
-im0 = axes[0].imshow(true_velocity_field.T, extent=plot_ext, cmap='jet', aspect='equal')
+im0 = axes[0].imshow(true_velocity_field.T, extent=plot_ext, cmap='jet', aspect='equal', vmin=V_MIN, vmax=V_MAX)
 for sp in sources_np:
     axes[0].scatter(sp[0], sp[1], c='yellow', s=120, marker='*', edgecolors='k', zorder=5)
 axes[0].set_title("True Velocity Model")
 fig.colorbar(im0, ax=axes[0])
 
-im1 = axes[1].imshow(v_inv.T, extent=plot_ext, cmap='jet', aspect='equal')
+im1 = axes[1].imshow(v_inv.T, extent=plot_ext, cmap='jet', aspect='equal', vmin=V_MIN, vmax=V_MAX)
 axes[1].scatter(receivers_np[:,0], receivers_np[:,1], c='white', s=2, alpha=0.4)
 axes[1].set_title(f"Inverted Velocity")
 fig.colorbar(im1, ax=axes[1])
 
 err = np.abs(v_inv - true_velocity_field)
-im2 = axes[2].imshow(err.T, extent=plot_ext, cmap='Reds', aspect='equal')
+im2 = axes[2].imshow(err.T, extent=plot_ext, cmap='Reds', aspect='equal', vmin=0, vmax=0.4)
 axes[2].set_title(f"Absolute Error")
 fig.colorbar(im2, ax=axes[2])
 
@@ -310,6 +297,6 @@ for ax in axes:
 
 #plt.suptitle("PINN FWI: 4 Algorithmic Improvements with Comprehensive Metrics", fontsize=14)
 plt.tight_layout()
-plt.savefig("improved_inversion.png", dpi=300)
-print("Saved: improved_inversion.png")
-plt.show()
+plt.savefig(f"inversion_{N_WELLS}w.png", dpi=300)
+print(f"Saved: inversion_{N_WELLS}w.png")
+plt.close(fig)
